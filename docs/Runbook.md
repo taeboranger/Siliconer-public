@@ -122,3 +122,9 @@ Responses는 `store:false`, 도구 미제공, JSON Schema 출력, evidence ID �
 일반 API/Worker는 원본 요청 body, Authorization/Cookie, upstream 오류 body를 로그에 남기지 않는다. 임의 명령·SSH·sync/배포 기능은 제공하지 않는다. 감사 로그는 내부 작업과 사용자 판단을 별도 기록한다.
 
 DB에는 SBOM 원문·판정 근거·보고서·계정이 함께 있으므로 암호화 백업과 접근 통제를 적용한다. `pg_dump`를 전용 백업 계정으로 수행하고 별도 매체/위치에 보관한다. 복원은 격리된 PostgreSQL에서 migration checksum·원본 SBOM hash·로그인·재검사를 확인한 뒤 절체한다. 단일 노드 볼륨 스냅샷만으로 HA나 외부 백업을 대신하지 않는다. v0.1은 장기 증거 자동 삭제를 수행하지 않으므로 보존량·디스크 quota를 모니터링하고 보존 정책을 운영자가 관리한다.
+
+## Kubernetes 이미지 수집 권한
+
+수집 대상은 `IMAGE_TARGETS`에 등록한다. 수집기는 먼저 지정한 이름으로 Namespace를 조회한다. 삭제되었거나 종료 중이면 건너뛰고 다음 대상을 처리한다. 존재하는 대상의 Pod 조회 권한 오류는 작업 실패로 기록한다.
+
+[수집기 권한 예시](../deploy/examples/image-collector-rbac.yaml)의 `example-app`을 대상 네임스페이스로, 서비스 계정 참조를 실제 수집기 계정으로 바꾼다. ClusterRole과 ClusterRoleBinding은 수집기 배포에서 관리하고, Role과 RoleBinding은 각 대상 서비스의 GitOps에서 관리한다. 새 대상을 등록할 때는 `resourceNames`와 수집 커넥터의 자산·네임스페이스 연결도 함께 갱신한다.

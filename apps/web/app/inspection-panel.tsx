@@ -10,6 +10,12 @@ type Row=Record<string,any>;
 type Submit=(path:string,body:unknown,method?:string)=>Promise<any>;
 const states:Record<string,string>={queued:'대기',planning:'레포트 해석 중',collecting:'근거 조사 중',completed:'완료',blocked:'중단',failed:'실패'};
 const verdicts:Record<string,string>={affected:'작업 필요',not_affected:'작업 불필요',under_investigation:'확인 필요'};
+const automationHoldLabels:Record<string,string>={
+  evidence_id_not_found:'인용한 자료를 찾을 수 없습니다.',
+  evidence_target_out_of_scope:'인용한 자료와 이 자산의 연결을 확인하지 못했습니다.',
+  evidence_expired:'인용한 자료의 유효기간이 지났습니다.',
+  decision_evidence_missing:'판정을 뒷받침하는 유효한 인용이 없습니다.',
+};
 const time=(value?:string)=>value?new Date(value).toLocaleString('ko-KR'):'—';
 
 function overallVerdict(targets:Row[],total=targets.length){
@@ -137,7 +143,7 @@ function InspectionDetail({id,request,submit,canSubmit,llmEnabled,busy,revision}
     <div className="analysis-metadata"><span>시작 {time(detail.started_at)}</span><span>종료 {time(detail.finished_at)}</span><span>{detail.analysis_settings?.model??'기존 모델'} · {detail.analysis_settings?.effort??'기본 추론'}</span></div>
     {detail.error_code?<p className="warning">{inspectionFailureMessage(detail.error_code)}</p>:null}
     {detail.result?.evidence_changed?<p className="notice">{Array.isArray(detail.result.changed_target_ids)
-      ? `검사 당시 결과를 보관했습니다. 근거가 유지된 대상은 티켓에 반영했습니다.`
+      ? '검사 당시 결과를 보관했습니다. 근거가 바뀐 대상은 이번 티켓 처리에서 제외했습니다.'
       : '검사 도중 배포·수집 근거가 변경됐습니다. 검사 당시 결과를 보관했습니다.'}</p>:
       detail.stale?<p className="notice">검사 당시의 결과입니다. 현재 상태는 새 검사로 확인하세요.</p>:null}
     {detail.result?<>
@@ -153,13 +159,15 @@ function InspectionDetail({id,request,submit,canSubmit,llmEnabled,busy,revision}
         const pending=job?.state==='queued'||job?.state==='running';
         const ticket=detail.tickets?.find((entry:Row)=>entry.target_id===targetId);
         const remediationPrs:RemediationPr[]=ticket?.remediationPrs??[];
+        const holdReasons:string[]=target.automation_hold_reasons??[];
         return <div className="target-assessment" key={targetId}><details open={open} onToggle={event=>{
           const next=event.currentTarget.open;
           setExpanded(current=>next===current.includes(targetId)?current:next?[...current,targetId]:current.filter(value=>value!==targetId));
         }}>
-          <summary><strong>{targetName(target,detail.evidence,detail.tickets)}</strong><span className={`badge badge-${target.status}`}>{verdicts[target.status]??'확인 필요'}</span></summary>
+          <summary><strong>{targetName(target,detail.evidence,detail.tickets)}</strong><span className={`badge badge-${target.status}`}>{verdicts[target.status]??'확인 필요'}</span>{holdReasons.length?<span className="badge badge-under_investigation">자동 조치 보류</span>:null}</summary>
           {open?<>
             <p>{target.response_summary}</p>
+            {holdReasons.length?<div className="notice"><strong>자동 조치 보류</strong><ul>{holdReasons.map(reason=><li key={reason}>{automationHoldLabels[reason]??'자동 조치의 근거를 확인하지 못했습니다.'}</li>)}</ul></div>:null}
             {target.status==='affected'&&target.recommended_actions?.length?<div className="recommended-action"><strong>권고 조치</strong><ul>{target.recommended_actions.map((action:string,index:number)=><li key={index}>{action}</li>)}</ul></div>:null}
             {generated?<section className="generated-analysis"><h3>상세 분석과 조치 권고</h3><p>{generated.explanation}</p>{generated.recommended_actions?.length?<ol>{generated.recommended_actions.map((action:string,index:number)=><li key={index}>{action}</li>)}</ol>:null}
               {generated.limitations?.length?<details><summary>추가 확인 사항</summary><ul>{generated.limitations.map((item:string,index:number)=><li key={index}>{item}</li>)}</ul></details>:null}

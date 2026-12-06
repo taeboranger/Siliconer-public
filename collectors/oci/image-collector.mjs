@@ -15,18 +15,24 @@ function repository(image){
 let failures=0;
 for(const target of targets){
   try{await collect(target);}
-  catch{failures++;console.error(JSON.stringify({event:'image_digest_collection_failed',namespace:target.namespace}));}
+  catch(error){
+    failures++;
+    console.error(JSON.stringify({event:'image_digest_collection_failed',namespace:target.namespace,
+      reason:error.status ? 'kubernetes_http_'+error.status :
+        /^(pod_list_(too_large|incomplete)|unexpected_namespace|snapshot_ingest_http_\d{3})$/.test(error.message)
+          ? error.message : 'request_failed'}));
+  }
 }
 if(failures)process.exitCode=1;
 
-async function collect({applicationId,namespace,repositories}){
-  const observedAt=new Date().toISOString();
-  const query=new URLSearchParams({limit:'250',fieldSelector:'status.phase=Running'});
-  const path=`/api/v1/namespaces/${encodeURIComponent(namespace)}/pods?${query}`;
-  const list=await new Promise((resolve,reject)=>{
+function readKubernetes(path){
+  return new Promise((resolve,reject)=>{
     const req=request({hostname:'kubernetes.default.svc',path,ca,headers:{Authorization:'Bearer '+token.trim()},signal:AbortSignal.timeout(15000)},async response=>{
       try{
-        if(response.statusCode!==200)throw Error('pod_list_failed');
+        if(response.statusCode!==200){
+          response.resume();
+          throw Object.assign(Error('kubernetes_request_failed'),{status:response.statusCode});
+        }
         const chunks=[];let size=0;
         for await(const chunk of response){size+=chunk.length;if(size>4*1024*1024)throw Error('pod_list_too_large');chunks.push(chunk);}
         resolve(JSON.parse(Buffer.concat(chunks).toString('utf8')));
@@ -34,6 +40,36 @@ async function collect({applicationId,namespace,repositories}){
     });
     req.on('error',reject);req.end();
   });
+}
+
+async function namespaceActive(path,namespace){
+  let reason;
+  try{
+    const resource=await readKubernetes(path);
+    if(resource.metadata?.name!==namespace)throw Error('unexpected_namespace');
+    if(!resource.metadata.deletionTimestamp)return true;
+    reason='terminating';
+  }catch(error){
+    if(error.status!==404)throw error;
+    reason='deleted';
+  }
+  console.log(JSON.stringify({event:'image_digest_collection_skipped',namespace,reason}));
+  return false;
+}
+
+async function collect({applicationId,namespace,repositories}){
+  const observedAt=new Date().toISOString();
+  const path=`/api/v1/namespaces/${encodeURIComponent(namespace)}`;
+  if(!await namespaceActive(path,namespace))return;
+  const query=new URLSearchParams({limit:'250',fieldSelector:'status.phase=Running'});
+  let list;
+  try{
+    list=await readKubernetes(`${path}/pods?${query}`);
+  }catch(error){
+    // Namespace deletion also removes the RoleBinding between the two reads.
+    if([403,404].includes(error.status) && !await namespaceActive(path,namespace))return;
+    throw error;
+  }
   if(!Array.isArray(list.items)||list.metadata?.continue)throw Error('pod_list_incomplete');
   const containers=[];
   for(const pod of list.items){

@@ -34,7 +34,11 @@ export const investigationResultSchema=z.object({
 const submission=z.object({title:z.string().min(1).max(200),reportText:z.string().min(30).max(100000).optional(),reportId:z.uuid().optional(),
   referenceUrl:z.url().max(2000).optional(),applicationIds:z.array(z.uuid()).max(100).optional(),factAssetIds:z.array(z.string().min(1).max(200)).max(100).optional(),
   analysisSettings:analysisSettingsSchema.optional(),force:z.boolean().default(false)}).strict().refine(value=>Boolean(value.reportText||value.reportId),{message:'A report is required'});
-export type EvaluatedTarget=z.infer<typeof investigationResultSchema>['targets'][number]&{applicability?:'not_applicable';applicability_reason?:string;observed_evidence_ids?:string[]};
+type AutomationHoldReason='evidence_id_not_found'|'evidence_target_out_of_scope'|'evidence_expired'|'decision_evidence_missing';
+export type EvaluatedTarget=z.infer<typeof investigationResultSchema>['targets'][number]&{
+  applicability?:'not_applicable';applicability_reason?:string;observed_evidence_ids?:string[];
+  automation_hold_reasons?:AutomationHoldReason[];
+};
 export type EvaluatedResult=Omit<z.infer<typeof investigationResultSchema>,'targets'>&{targets:EvaluatedTarget[]};
 
 const triageTarget=investigationResultSchema.shape.targets.element;
@@ -44,7 +48,13 @@ const triageResultSchema=z.object({targets:z.array(triageTarget.pick({
   response_summary:z.string().max(180),
   checks:z.array(triageTarget.shape.checks.element.omit({explanation:true}).strip()).max(16),
 }).strip()).max(30)});
-const triagePromptVersion='investigation-17';
+const triagePromptVersion='investigation-18';
+
+interface CitationDiagnostic {
+  targetId:string;batch:number;section:'version_comparison'|'checks';itemIndex:number;
+  reason:Exclude<AutomationHoldReason,'decision_evidence_missing'>;
+  evidenceId:string|null;citationFingerprint:string|null;evidenceTargetId:string|null;
+}
 
 function reportAccessSql(actorId:string){
   return `(r.created_by=${actorId} OR EXISTS (SELECT 1 FROM investigations submitted
@@ -104,6 +114,7 @@ export async function runInvestigation(db:Database,id:string,baseSettings:Settin
   const tools=providedTools??new InspectionTools(db,config,original);await tools.init();
   async function stage(state:string,label:string,plan?:unknown){await db.query('UPDATE investigations SET state=$2,stage=$3,plan=COALESCE($4::jsonb,plan),evidence=$5,started_at=COALESCE(started_at,now()),finished_at=NULL,updated_at=now() WHERE id=$1 AND deleted_at IS NULL',[id,state,label,plan?JSON.stringify(plan):null,JSON.stringify(tools.evidence)]);}
   try{
+    const citationDiagnostics:CitationDiagnostic[]=[];
     await stage('planning','레포트의 제품·버전·취약 조건 해석');
     const linkedRepositories=new Set(tools.targets.filter(t=>t.kind==='application').flatMap(t=>(t.metadata.source_repositories??[]).map((r:any)=>r.target_id)));
     const allTargets=tools.targets.filter(t=>t.kind!=='repository'||(t.metadata.repository_kind!=='gitops'&&!linkedRepositories.has(t.id)));
@@ -187,6 +198,7 @@ export async function runInvestigation(db:Database,id:string,baseSettings:Settin
       input.push({role:'system',content:'When collector:node-runtime-versions, operator:node-runtime-versions or image:node-runtime-versions is present, use its exact brotli_version for the Node.js bundled Brotli comparison and cite it even when another product is unknown. Distinguish runtime and static image evidence. Report the exact version and applicable vendor patch separately. Do not substitute a Dockerfile tag or claim the bundled version is unknown. The requested OCI index digest and resolved platform manifest digest can differ normally; a running_digest_observed image_catalog passed verification of that relationship.'});
       if(isBrotliAdvisory)input.push({role:'system',content:'For CVE-2026-111497 use vendor_fix evidence for the exact observed Node.js or Debian/Ubuntu release. A vendor backport is fixed even if the underlying Brotli version string stayed the same. Independently identified operating-system or embedded implementations each get their own row. The Siemens part concerns named Siemens products only. Do not present it as a follow-up task when none of those products was identified in the scoped inventory; report any limitations of that inventory separately.'});
       input.push({role:'system',content:'Host collector observations identify the host OS release, running kernel release and installed dpkg binary/source packages with full epoch and distribution revision. Use host_packages for additional product names. A complete package search can exclude absence only within the named dpkg installed-package scope; never claim absence of manually installed software, containers or application language packages. Installed package presence does not prove a service is enabled or externally exposed. For Ubuntu/Debian packages, vendors may backport security fixes without changing the upstream version: use a distribution-specific affected/fixed package revision provided in the report. If the report only gives an upstream version and a vendor patch cannot be established, return under_investigation with the missing vendor advisory/revision instead of asserting affected or safe. Running kernel_release is separate from installed linux-image packages; a newer installed kernel does not establish that a reboot occurred.'});
+      input.push({role:'system',content:'Decide if the evidence answers the specific conditions of the report. Partial inventory can suffice for a positively identified version; complete inventory alone does not establish the state of runtime settings. Explain the unresolved condition when returning under_investigation. Copy full evidence IDs exactly.'});
       await stage('collecting',`대상 묶음 ${batchIndex+1}/${batches.length} 조사`,plan);
       for(let turn=0;turn<8;turn++){
         const activeTools=turn<4&&batchCalls<12?inspectionToolDefinitions:[];
@@ -202,34 +214,42 @@ export async function runInvestigation(db:Database,id:string,baseSettings:Settin
           if(new Set(result.targets.map(t=>t.target_id)).size!==result.targets.length)throw new AppError('inspection_duplicate_targets',409);
           for(const target of result.targets){
             const known=tools.targets.find(t=>t.id===target.target_id);if(!known||!batchIds.has(target.target_id))throw new AppError('inspection_target_out_of_scope',409);
-            const cited=new Set<string>();let incomplete=false;
-            for(const comparison of target.version_comparison){
-              for(const evidenceId of comparison.evidence_ids){const e=tools.evidence.find(e=>e.id===evidenceId);if(!e||!await tools.canCite(target.target_id,evidenceId))throw new AppError('llm_invalid_evidence',409);cited.add(evidenceId);if(e.expires_at&&Date.parse(e.expires_at)<=Date.now())incomplete=true;}
-              if(comparison.result!=='unknown'&&!comparison.evidence_ids.length){comparison.result='unknown';incomplete=true;}
-            }
-            const versionChecks=plan.checks.filter(c=>c.kind==='version');
-            const versionRisk=target.status==='affected'&&versionChecks.length>0&&(versionChecks.every(c=>target.checks.some(v=>v.check_id===c.id&&v.result==='met'&&v.evidence_ids.length>0))||(target.version_comparison.some(v=>v.result==='affected'&&v.evidence_ids.length>0)&&versionChecks.some(c=>target.checks.some(v=>v.check_id===c.id&&v.result==='met'&&v.evidence_ids.length>0))));
-            const versionExcluded=target.status==='not_affected'&&target.checks.some(c=>versionChecks.some(v=>v.id===c.check_id)&&c.result==='not_met'&&c.evidence_ids.length>0);
             if(new Set(target.checks.map(c=>c.check_id)).size!==target.checks.length)throw new AppError('inspection_duplicate_check_ids',409);
-            for(const check of target.checks){
-              if(!checkIds.has(check.check_id))throw new AppError('inspection_unknown_check',409);
-              for(const evidenceId of check.evidence_ids){const e=tools.evidence.find(e=>e.id===evidenceId);if(!e||!await tools.canCite(target.target_id,evidenceId))throw new AppError('llm_invalid_evidence',409);cited.add(evidenceId);if(e.expires_at && Date.parse(e.expires_at)<=Date.now())incomplete=true;}
-              if((check.result==='unknown'||!check.evidence_ids.length)&&!(versionRisk||(versionExcluded&&plan.checks.find(c=>c.id===check.check_id)?.kind==='condition')))incomplete=true;
-            }
-            if(target.checks.length!==checkIds.size||!cited.size)incomplete=true;
-            const evidence=tools.evidence.filter(e=>cited.has(e.id));
-            if(target.status==='not_affected'&&!versionExcluded&&!evidence.some(e=>e.complete))incomplete=true;
-            if(incomplete){
-              if(target.status!=='under_investigation'){
-                const verified=target.version_comparison.find(version=>version.result==='outside_range'&&version.evidence_ids.length&&
-                  version.evidence_ids.every(id=>tools.evidence.some(item=>item.id===id&&(!item.expires_at||Date.parse(item.expires_at)>Date.now()))));
-                target.response_summary=verified
-                  ? `${verified.product.slice(0,80)} 버전은 영향 범위 밖이며, 나머지 조건은 확인이 필요합니다.`
-                  : '유효한 근거가 부족해 작업 여부를 추가 확인해야 합니다.';
+            if(target.checks.some(c=>!checkIds.has(c.check_id)))throw new AppError('inspection_unknown_check',409);
+            const holds=new Set<AutomationHoldReason>();
+            const trusted=new Set<string>();
+            const items=[
+              {section:'version_comparison',entries:target.version_comparison},
+              {section:'checks',entries:target.checks},
+            ] as const;
+            for(const {section,entries} of items){
+              for(const [itemIndex,item] of entries.entries()){
+                const issuedIds:string[]=[];
+                for(const evidenceId of new Set(item.evidence_ids)){
+                  const evidence=tools.evidence.find(e=>e.id===evidenceId);
+                  if(evidence)issuedIds.push(evidenceId);
+                  const reason=!evidence?'evidence_id_not_found':
+                    !await tools.canCite(target.target_id,evidenceId)?'evidence_target_out_of_scope':
+                    evidence.expires_at&&Date.parse(evidence.expires_at)<=Date.now()?'evidence_expired':null;
+                  if(!reason){trusted.add(evidenceId);continue;}
+                  if(!holds.has(reason)){
+                    // Log one example per reason and target. The model controls the citation text.
+                    const idFormat=/^ev:[a-f0-9]{24}$/.test(evidenceId);
+                    citationDiagnostics.push({targetId:target.target_id,batch:batchIndex+1,section,itemIndex,reason,
+                      evidenceId:idFormat?evidenceId:null,citationFingerprint:idFormat?null:hash(evidenceId),
+                      evidenceTargetId:evidence?.target_id??null});
+                  }
+                  holds.add(reason);
+                }
+                item.evidence_ids=issuedIds;
               }
-              target.status='under_investigation';
-              target.confidence='low';
             }
+            const supportsDecision=target.status==='affected'
+              ? [...target.checks.filter(c=>c.result==='met'),...target.version_comparison.filter(c=>c.result==='affected')]
+              : [...target.checks.filter(c=>c.result==='not_met'),...target.version_comparison.filter(c=>c.result==='outside_range')];
+            if(target.status!=='under_investigation'&&!supportsDecision.some(item=>item.evidence_ids.some(evidenceId=>trusted.has(evidenceId))))
+              holds.add('decision_evidence_missing');
+            if(holds.size)target.automation_hold_reasons=[...holds];
           }
           if(batches.length>1&&result.targets.length!==batch.length)throw new AppError('inspection_incomplete_batch',409);
           results.push(result);batchComplete=true;break;
@@ -288,11 +308,12 @@ export async function runInvestigation(db:Database,id:string,baseSettings:Settin
     const body={...result,targets:result.targets.map(t=>({...t,target_name:tools.targets.find(a=>a.id===t.target_id)!.name})),target_count:allTargets.length,basis:'llm_evidence_analysis',assessment_scope:'configured_declarations_and_collected_observations',provider:settings.llmProvider,plan_version:triagePromptVersion,tool_calls:calls,evidence_changed:evidenceChanged,changed_target_ids:[...changedTargets]};
     return await db.transaction(async tx=>{
       const {ids:ticketIds,affectedIds}=await linkInvestigationTickets(tx,row,plan,
-        {...result,targets:targets.filter(target=>!changedTargets.has(target.target_id)&&targetExpiry(target)>now)},tools.targets,tools.evidence);
+        {...result,targets:targets.filter(target=>!target.automation_hold_reasons?.length&&!changedTargets.has(target.target_id)&&targetExpiry(target)>now)},tools.targets,tools.evidence);
       if(config.remediation?.recipes.length)for(const ticketId of affectedIds)await enqueue(tx,'remediate',{ticketId,investigationId:id},`remediate:${ticketId}`);
       const saved={...body,ticket_ids:ticketIds};
       const completedStage=ticketIds.length?'검사 완료 · 티켓 연결':evidenceChanged?'검사 완료 · 검사 중 근거 변경':'검사 완료';
       await tx.query("UPDATE investigations SET state='completed',stage=$6,result=$2,evidence=$3,error_code=NULL,expires_at=$4,cache_key=$5,finished_at=now(),updated_at=now() WHERE id=$1",[id,JSON.stringify(saved),JSON.stringify(tools.evidence),expires,runCacheKey,completedStage]);
+      if(citationDiagnostics.length)await audit(tx,'worker','investigation.citations_unverified',id,{citations:citationDiagnostics});
       await audit(tx,'worker','investigation.completed',id,{toolCalls:calls,ticketIds,evidenceChanged});return saved;
     });
   }catch(error){
@@ -406,7 +427,7 @@ export function registerInvestigationRoutes(app:FastifyInstance,db:Database,conf
     await verifyInvestigationAccess(db,config,{created_by:row.created_by,scope:row.scope},req.actor!);
     const runSettings=settingsForAnalysis(settings,row.analysis_settings);
     const latestKey=row.state==='completed'?hash({org:ORG,report:row.report_text,scope:row.scope,stamp:await inspectionStamp(db,row.scope,config),model:runSettings.model,
-      ...(['investigation-10','investigation-11','investigation-12','investigation-13','investigation-14','investigation-15','investigation-16',triagePromptVersion].includes(row.result?.plan_version)?{effort:runSettings.reasoningEffort}:{}),provider:settings.llmProvider,prompt:row.result?.plan_version??'investigation-8'}):row.cache_key;
+      ...(['investigation-10','investigation-11','investigation-12','investigation-13','investigation-14','investigation-15','investigation-16','investigation-17',triagePromptVersion].includes(row.result?.plan_version)?{effort:runSettings.reasoningEffort}:{}),provider:settings.llmProvider,prompt:row.result?.plan_version??'investigation-8'}):row.cache_key;
     const [tickets,detailJobs,detailHistory,usage]=await Promise.all([
       db.query(`SELECT t.*,it.assessment AS inspection_assessment,COALESCE(pr.items,'[]'::jsonb) AS "remediationPrs"
         FROM investigation_tickets it JOIN tickets t ON t.organization_id=it.organization_id AND t.id=it.ticket_id

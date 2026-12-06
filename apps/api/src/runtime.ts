@@ -59,7 +59,13 @@ export class Runtime {
       case 'osv': if (!this.config.osv) throw new AppError('osv_disabled', 409); await syncOsv(this.db); break;
       case 'assess': await assessAll(this.db, this.config.evidenceTtlSeconds); break;
       case 'report': await generateReport(this.db, job.payload.findingId, job.payload.targetVersion, this.settings, job.id, fetch, this.config,job.payload.codePaths ?? []); break;
-      case 'investigate': await runInvestigation(this.db,job.payload.investigationId,this.settings,this.config,job.id);break;
+      case 'investigate': {
+        const result=await runInvestigation(this.db,job.payload.investigationId,this.settings,this.config,job.id);
+        const held=result.targets.filter(target=>target.automation_hold_reasons?.length)
+          .map(target=>({targetId:target.target_id,reasons:target.automation_hold_reasons}));
+        if(held.length)this.log({jobId:job.id,investigationId:job.payload.investigationId,code:'investigation_automation_held',targets:held});
+        break;
+      }
       case 'investigation-detail': await runInvestigationDetail(this.db,this.config,this.settings,{
         investigationId:job.payload.investigationId,targetId:job.payload.targetId,requestedBy:job.payload.requestedBy,analysisSettings:job.payload.analysisSettings,
       },job.id);break;

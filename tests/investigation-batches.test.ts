@@ -19,7 +19,7 @@ test('large inspections use bounded target batches and save tickets only after e
   const plan={threat:{severity:'unknown',basis:'unknown',headline:'Test',impact:'Test',severity_reason:'Test',cvss_score:null},summary:'Version check',products:[],checks:[{id:'version',kind:'version',question:'Affected?',required_evidence:'Image tag'}]};
   const report={title:'Batch test',reportText:'Test report for declared nginx image versions: 1.26.1 is affected; 1.26.2 is fixed.',force:true};
   let batchCalls=0;
-  function transport(fail=false,otherUnknown=false,repeat=false,changeEvidence=false):Transport{return async(_url,init)=>{
+  function transport(fail=false,otherUnknown=false,repeat=false,changeEvidence=false,crossTarget=false):Transport{return async(_url,init)=>{
     const payload=JSON.parse(String(init?.body)),format=payload.text.format.name;
     const respond=(output:any[])=>Response.json({status:'completed',usage:{input_tokens:10,output_tokens:10},output});
     const result=(r:unknown)=>respond([{content:[{type:'output_text',text:JSON.stringify(r)}]}]);
@@ -35,7 +35,20 @@ test('large inspections use bounded target batches and save tickets only after e
     if(!outputs.length){batchCalls++;if(fail&&batchCalls===2)throw new Error('Simulated second-batch failure');return respond(targets.map((t:any)=>({type:'function_call',name:'asset_evidence',call_id:t.id,arguments:JSON.stringify({target_id:t.id})})));}
     const evidence=outputs.flatMap((o:any)=>JSON.parse(o.output).evidence??[]);
     if(changeEvidence&&batchCalls===3)await db.query("UPDATE applications SET desired_images='[\"nginx:1.27.0\"]' WHERE name='batch-0'");
-    return result({summary:'Checked two services',targets:targets.map((t:any)=>{const e=evidence.find((e:any)=>e.target_id===t.id),affected=e.facts.images.includes('nginx:1.26.1');return {target_id:t.id,status:affected?'affected':'not_affected',confidence:'high',response_summary:'Declared version compared',explanation:'Image evidence',version_comparison:otherUnknown?[{product:'nginx',observed_version:affected?'1.26.1':'1.26.2',affected_range:'<1.26.2',fixed_version:'1.26.2',result:affected?'affected':'outside_range',evidence_ids:[e.id]}]:[],checks:[{check_id:'version',result:affected?'met':'not_met',evidence_ids:[e.id],explanation:'Version comparison'},...(otherUnknown?[{check_id:'other-version',result:'unknown',evidence_ids:[],explanation:'Unrelated version unavailable'}]:[])],recommended_actions:[]}}),limitations:['Declared versions only']});
+    const evaluated=targets.map((target:any)=>{
+      const record=evidence.find((item:any)=>item.target_id===target.id);
+      const affected=record.facts.images.includes('nginx:1.26.1');
+      const versionCitation=crossTarget&&target.name==='batch-0'
+        ? evidence.find((item:any)=>item.target_id!==target.id).id : record.id;
+      return {target_id:target.id,status:affected?'affected':otherUnknown?'under_investigation':'not_affected',confidence:'high',
+        response_summary:!affected&&otherUnknown?'nginx 버전은 영향 범위 밖이며, 다른 제품은 확인이 필요합니다.':'Declared version compared',
+        version_comparison:otherUnknown?[{product:'nginx',observed_version:affected?'1.26.1':'1.26.2',affected_range:'<1.26.2',
+          fixed_version:'1.26.2',result:affected?'affected':'outside_range',evidence_ids:[record.id]}]:[],
+        checks:[{check_id:'version',result:affected?'met':'not_met',evidence_ids:[versionCitation]},
+          ...(otherUnknown?[{check_id:'other-version',result:'unknown',evidence_ids:[]}]:[])],
+      };
+    });
+    return result({targets:evaluated});
   };}
   process.env.OPENAI_API_KEY='test-only-batch-key';
   try{
@@ -53,7 +66,16 @@ test('large inspections use bounded target batches and save tickets only after e
     assert.equal(mixed.targets.filter(t=>t.status==='affected').length,3);assert.equal(mixed.targets.filter(t=>t.status==='under_investigation').length,3);
     assert(mixed.targets.filter(t=>t.status==='under_investigation').every(t=>
       t.version_comparison.some(version=>version.product==='nginx'&&version.result==='outside_range')&&
-      t.response_summary.includes('nginx')&&t.response_summary.includes('나머지 조건은 확인')));
+      t.response_summary.includes('nginx')&&t.response_summary.includes('다른 제품은 확인')));
+    const shared=await createInvestigation(db,config,settings,user,{...report,reportText:report.reportText+' Test a cross-asset citation.'});
+    const withShared=await runInvestigation(db,shared.id,settings,config,undefined,transport(false,false,false,false,true));
+    const held=withShared.targets.find(target=>target.target_name==='batch-0')!;
+    assert.equal(held.status,'affected');
+    assert.deepEqual(held.automation_hold_reasons,['evidence_target_out_of_scope','decision_evidence_missing']);
+    assert.equal(held.checks[0].evidence_ids.length,1);
+    assert.equal(withShared.targets.length,6);
+    assert.equal(withShared.ticket_ids.length,2);
+    assert.deepEqual(await db.query('SELECT target_id FROM investigation_tickets WHERE investigation_id=$1 AND target_id=$2',[shared.id,held.target_id]),[]);
     const exhausted=await createInvestigation(db,config,settings,user,{...report,reportText:report.reportText+' Collection exhaustion test.'});
     const bounded=await runInvestigation(db,exhausted.id,settings,config,undefined,transport(false,false,true));assert(bounded.targets.every(t=>t.status==='under_investigation'));assert.equal(bounded.tool_calls,24);
     batchCalls=0;
